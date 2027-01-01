@@ -2,7 +2,6 @@
 # FIX: no cross-region host leak. IND fallback chain. Lock verify per region.
 # PROXY POOL v2: 262 rotated proxies, alive preflight check, per-proxy rate gate,
 #                per-proxy 429 pause, sticky keep-alive sessions, worker retries on fresh proxy.
-# THREADS: custom 0–2000 (0=auto from proxy count). Host sem up to 512. Bio workers scale to 256.
 
 import os, sys, json, uuid, random, secrets, time, hmac, hashlib, warnings, socket, threading, ipaddress, queue, string, base64, re
 import requests, urllib3
@@ -28,6 +27,10 @@ except Exception:
 console = Console()
 PRI, SEC, AMB, TXT, MUT = "#00E676", "#00BBF9", "#FEE440", "#F0F4F8", "#7A869A"
 GLARE_PALETTE = ["#00F5D4", "#00BBF9", "#9B5DE5", "#F15BB5", "#FEE440", "#00E676"]
+
+FIXED_REGION = "IND"
+FIXED_COUNT = 50000
+FIXED_THREADS = 168
 
 def _glare_markup(text, phase, step=1, glare=True):
     out = []
@@ -509,10 +512,10 @@ _WORKING_LOGIN_PROFILE = {}
 def _sem_for(host_key):
     with NET_LOCK:
         if host_key not in HOST_SEM:
-            base = 16 if "connect" in host_key else (16 if "loginbp" in host_key else 24)
+            base = 8 if "connect" in host_key else (8 if "loginbp" in host_key else 12)
             n_prox = len([p for p in PROXIES if p])
-            scale = max(1, min(32, n_prox // 4 + 1)) if n_prox else 2
-            cap = min(512, base * scale)
+            scale = max(1, min(8, n_prox // 6 + 1)) if n_prox else 1
+            cap = min(128, base * scale)
             HOST_SEM[host_key] = threading.Semaphore(cap)
         return HOST_SEM[host_key]
 
@@ -528,9 +531,9 @@ def _mark_cooldown(host_key, mult=1.0):
     with NET_LOCK: HOST_COOLDOWN[host_key] = max(HOST_COOLDOWN.get(host_key, 0.0), now + wait)
 
 STATE = {
-    "ok":0, "retries":0, "total":0, "region":"BD", "active":0, "speed":0.0,
+    "ok":0, "retries":0, "total":0, "region":"IND", "active":0, "speed":0.0,
     "logs":[], "lock": threading.Lock(), "stop": threading.Event(),
-    "accounts":[], "cache":{}, "worker_count": 6, "start_time": time.time(),
+    "accounts":[], "cache":{}, "worker_count": FIXED_THREADS, "start_time": time.time(),
     "proxy_used": 0, "bio_ok": 0, "last_progress": time.time(),
 }
 
@@ -1282,27 +1285,16 @@ def normalize_region(raw):
     return ["BD"]
 
 def main():
-    # ========== FIXED VALUES (no prompts, no Railway Variables needed) ==========
-    FIXED_REGION  = "IND"     # change if you want BD / ALL / etc
-    FIXED_COUNT   = 50000     # how many accounts
-    FIXED_THREADS = 170       # threads (good for ~1100 proxies)
-    # ===========================================================================
-
-    raw = FIXED_REGION
+    boot_anim(); show_regions()
+    regs = normalize_region(FIXED_REGION); load_proxies()
     cnt = FIXED_COUNT
-    thr_in = FIXED_THREADS
-
-    console.print(f"[{PRI}]FIXED mode · region={raw} · count={cnt} · threads={thr_in}[/]")
-    load_proxies()
-    regs = normalize_region(raw)
+    WORKERS = FIXED_THREADS
     n_prox = len([p for p in PROXIES if p])
-
-    HARD_MAX_THREADS = 2000
-    WORKERS = max(1, min(thr_in, HARD_MAX_THREADS))
     if n_prox:
-        console.print(f"[{PRI}]Workers: {WORKERS} across {n_prox} proxies[/]")
+        console.print(f"[{PRI}]Fixed Config -> Region: {regs[0]} | Accounts: {cnt} | Workers: {WORKERS} across {n_prox} proxies[/]")
     else:
-        console.print(f"[{AMB}]No proxy — workers={WORKERS} (direct IP; rate-limit risk)[/]")
+        console.print(f"[{AMB}]Fixed Config -> Region: {regs[0]} | Accounts: {cnt} | Workers: {WORKERS} (direct mode)[/]")
+
     unlimited = cnt <= 0; target = 0 if unlimited else len(regs) * cnt
     STATE["accounts"] = load(ACCOUNTS_FILE, []); STATE["cache"] = load(TOKEN_CACHE_FILE, {})
     STATE["total"] = target; STATE["region"] = regs[0]; STATE["worker_count"] = WORKERS
@@ -1320,8 +1312,7 @@ def main():
                 try: save(TOKEN_CACHE_FILE, ca)
                 except: pass
     threading.Thread(target=saver, daemon=True).start()
-    # Bio workers scale with main workers (up to 256)
-    bio_workers = max(4, min(256, WORKERS // 4 + 2))
+    bio_workers = max(4, min(24, WORKERS // 3 + 1))
     for _ in range(bio_workers): threading.Thread(target=bio_worker_loop, daemon=True).start()
     rc = [0]; rlock = threading.Lock()
     def next_region():
@@ -1366,9 +1357,8 @@ def main():
                 if len(STATE["logs"]) > 12: STATE["logs"] = STATE["logs"][-12:]
             BIO_QUEUE.put((acc["server_url"], acc["token"], BIO_TEXT, proxy, region))
     threads = []
-    # Stagger start so 2k threads do not all hit OAuth at t=0
     for i in range(WORKERS):
-        def _delayed_worker(idx=i, delay=min(8.0, idx * 0.008)):
+        def _delayed_worker(delay=min(2.0, i * 0.05)):
             time.sleep(delay); worker()
         t = threading.Thread(target=_delayed_worker, daemon=True); threads.append(t); t.start()
 
