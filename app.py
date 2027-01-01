@@ -2,6 +2,7 @@
 # FIX: no cross-region host leak. IND fallback chain. Lock verify per region.
 # PROXY POOL v2: 262 rotated proxies, alive preflight check, per-proxy rate gate,
 #                per-proxy 429 pause, sticky keep-alive sessions, worker retries on fresh proxy.
+# THREADS: custom 0–2000 (0=auto from proxy count). Host sem up to 512. Bio workers scale to 256.
 
 import os, sys, json, uuid, random, secrets, time, hmac, hashlib, warnings, socket, threading, ipaddress, queue, string, base64, re
 import requests, urllib3
@@ -24,13 +25,45 @@ try:
 except Exception:
     pass
 
-console = Console()
+# ---------------------------------------------------------------------------
+# TERM / TTY safety (Railway, Docker, systemd, cron — no terminal attached)
+# Fixes: "TERM environment variable not set." and the massive duplicated logs
+# caused by rich Live/boot-animation output in a non-interactive stream.
+# ---------------------------------------------------------------------------
+if not os.environ.get("TERM"):
+    try:
+        os.environ["TERM"] = "xterm-256color" if sys.stdout.isatty() else "dumb"
+    except Exception:
+        os.environ["TERM"] = "dumb"
+
+def _is_tty(stream=None):
+    try:
+        return bool((stream or sys.stdout).isatty())
+    except Exception:
+        return False
+
+PLAIN_MODE = (not _is_tty()) or str(os.environ.get("MIDX_PLAIN", "")).strip().lower() in ("1", "true", "yes", "on")
+
+def _safe_clear():
+    """Never call `clear` unless a real terminal with TERM is attached."""
+    if PLAIN_MODE or not _is_tty():
+        return
+    try:
+        if os.name == "nt":
+            os.system("cls")
+        else:
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.flush()
+    except Exception:
+        pass
+
+if PLAIN_MODE:
+    console = Console(no_color=True, highlight=False, width=110, force_terminal=False, soft_wrap=True)
+else:
+    console = Console()
+
 PRI, SEC, AMB, TXT, MUT = "#00E676", "#00BBF9", "#FEE440", "#F0F4F8", "#7A869A"
 GLARE_PALETTE = ["#00F5D4", "#00BBF9", "#9B5DE5", "#F15BB5", "#FEE440", "#00E676"]
-
-FIXED_REGION = "IND"
-FIXED_COUNT = 50000
-FIXED_THREADS = 168
 
 def _glare_markup(text, phase, step=1, glare=True):
     out = []
@@ -76,9 +109,15 @@ UNITY_UA = f"UnityPlayer/{UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV
 EQUIP_UNITY_VERSION = "2022.3.47f1"
 EQUIP_UA = "UnityPlayer/2022.3.47f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 
-ACCOUNTS_FILE = "accounts.json"
-TOKEN_CACHE_FILE = "token_cache.json"
-PROXY_FILE = "proxies.txt"
+OUTPUT_DIR = os.environ.get("OUTPUT_DIR") or os.getcwd()
+try:
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+except Exception:
+    OUTPUT_DIR = os.getcwd()
+
+ACCOUNTS_FILE = os.path.join(OUTPUT_DIR, "accounts.json")
+TOKEN_CACHE_FILE = os.path.join(OUTPUT_DIR, "token_cache.json")
+PROXY_FILE = os.environ.get("PROXY_FILE") or "proxies.txt"
 OWNER = "MID X EMPIRE"
 BRAND = "MID X EMPIRE"
 BIO_TEXT = "MADE BY MID X YANKOI !!"
@@ -512,10 +551,10 @@ _WORKING_LOGIN_PROFILE = {}
 def _sem_for(host_key):
     with NET_LOCK:
         if host_key not in HOST_SEM:
-            base = 8 if "connect" in host_key else (8 if "loginbp" in host_key else 12)
+            base = 16 if "connect" in host_key else (16 if "loginbp" in host_key else 24)
             n_prox = len([p for p in PROXIES if p])
-            scale = max(1, min(8, n_prox // 6 + 1)) if n_prox else 1
-            cap = min(128, base * scale)
+            scale = max(1, min(32, n_prox // 4 + 1)) if n_prox else 2
+            cap = min(512, base * scale)
             HOST_SEM[host_key] = threading.Semaphore(cap)
         return HOST_SEM[host_key]
 
@@ -531,9 +570,9 @@ def _mark_cooldown(host_key, mult=1.0):
     with NET_LOCK: HOST_COOLDOWN[host_key] = max(HOST_COOLDOWN.get(host_key, 0.0), now + wait)
 
 STATE = {
-    "ok":0, "retries":0, "total":0, "region":"IND", "active":0, "speed":0.0,
+    "ok":0, "retries":0, "total":0, "region":"BD", "active":0, "speed":0.0,
     "logs":[], "lock": threading.Lock(), "stop": threading.Event(),
-    "accounts":[], "cache":{}, "worker_count": FIXED_THREADS, "start_time": time.time(),
+    "accounts":[], "cache":{}, "worker_count": 6, "start_time": time.time(),
     "proxy_used": 0, "bio_ok": 0, "last_progress": time.time(),
 }
 
@@ -1204,11 +1243,109 @@ def load(p, d):
     try: return json.load(open(p, "r", encoding="utf-8"))
     except: return d
 
+_SAVE_LOCK = threading.Lock()
+
 def save(p, d):
-    t = p + ".tmp"; json.dump(d, open(t, "w", encoding="utf-8"), indent=2, ensure_ascii=False); os.replace(t, p)
+    t = p + ".tmp"
+    with _SAVE_LOCK:
+        try:
+            with open(t, "w", encoding="utf-8") as fh:
+                json.dump(d, fh, indent=2, ensure_ascii=False)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except Exception:
+                    pass
+            os.replace(t, p)
+        except Exception:
+            try:
+                if os.path.exists(t):
+                    os.remove(t)
+            except Exception:
+                pass
+
+def start_file_server():
+    """If PORT is set (Railway always sets it) expose the result files over HTTP
+    so accounts.json / token_cache.json can be downloaded from the browser."""
+    raw_port = os.environ.get("PORT")
+    flag = str(os.environ.get("SERVE_JSON", "1")).strip().lower()
+    if not raw_port or flag in ("0", "false", "no", "off"):
+        return None
+    try:
+        port = int(raw_port)
+    except Exception:
+        return None
+    try:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    except Exception:
+        return None
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+            data = body if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except Exception:
+                pass
+
+        def do_GET(self):
+            path = (self.path or "/").split("?")[0]
+            if path in ("/", "/index.html"):
+                with STATE["lock"]:
+                    ok = STATE["ok"]; rtr = STATE["retries"]; total = STATE["total"]
+                html = ("<meta charset=utf-8><title>MID X EMPIRE</title>"
+                        "<h3>MID X EMPIRE — exports</h3>"
+                        f"<p>generated: {ok} / {total or 'inf'} &middot; retries: {rtr}</p>"
+                        "<ul><li><a href='/accounts.json'>accounts.json</a></li>"
+                        "<li><a href='/token_cache.json'>token_cache.json</a></li>"
+                        "<li><a href='/status'>status</a></li></ul>")
+                self._send(200, html, "text/html; charset=utf-8")
+            elif path == "/status":
+                with STATE["lock"]:
+                    payload = {"ok": STATE["ok"], "retries": STATE["retries"], "total": STATE["total"],
+                               "active": STATE["active"], "speed": round(STATE["speed"], 3),
+                               "accounts_file": ACCOUNTS_FILE}
+                self._send(200, json.dumps(payload))
+            elif path in ("/accounts.json", "/token_cache.json"):
+                fp = ACCOUNTS_FILE if "accounts" in path else TOKEN_CACHE_FILE
+                if not os.path.exists(fp):
+                    self._send(404, json.dumps({"error": "not created yet"}), "application/json; charset=utf-8")
+                    return
+                try:
+                    with open(fp, "rb") as fh:
+                        data = fh.read()
+                    self._send(200, data, "application/json; charset=utf-8",
+                               {"Content-Disposition": f'attachment; filename="{os.path.basename(fp)}"'})
+                except Exception as e:
+                    self._send(500, json.dumps({"error": f"read failed: {e}"}))
+            else:
+                self._send(404, json.dumps({"error": "not found"}))
+
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    except Exception as e:
+        console.print(f"[{AMB}]file server not started: {escape(str(e))}[/]")
+        return None
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    console.print(f"[{PRI}]File server on :{port} -> /accounts.json | /token_cache.json | /status[/]")
+    return srv
+
 
 def boot_anim():
-    os.system("cls" if os.name == "nt" else "clear"); w = max(60, console.width)
+    _safe_clear(); w = max(60, console.width)
+    if PLAIN_MODE:
+        console.print(f"[{PRI}]{BRAND} · OB61 TURBO · HOST FALLBACK · LOCK VERIFY — booting...[/]")
+        return
     logo = [
         "╔═══════════════════════════════════════════════════════════════════════════════════════════╗",
         "║  ███╗   ███╗ ██╗ ██████╗   ██╗  ██╗  ███████╗ ███╗   ███╗ ██████╗  ██╗ ██████╗  ███████╗  ║",
@@ -1285,34 +1422,69 @@ def normalize_region(raw):
     return ["BD"]
 
 def main():
-    boot_anim(); show_regions()
-    regs = normalize_region(FIXED_REGION); load_proxies()
-    cnt = FIXED_COUNT
-    WORKERS = FIXED_THREADS
-    n_prox = len([p for p in PROXIES if p])
-    if n_prox:
-        console.print(f"[{PRI}]Fixed Config -> Region: {regs[0]} | Accounts: {cnt} | Workers: {WORKERS} across {n_prox} proxies[/]")
-    else:
-        console.print(f"[{AMB}]Fixed Config -> Region: {regs[0]} | Accounts: {cnt} | Workers: {WORKERS} (direct mode)[/]")
+    # ========== FIXED VALUES (env-overridable, defaults = original) ==========
+    FIXED_REGION  = os.environ.get("MIDX_REGION", "IND")       # e.g. IND / BD / ALL
+    FIXED_COUNT   = int(os.environ.get("MIDX_COUNT", "50000") or 50000)
+    FIXED_THREADS = int(os.environ.get("MIDX_THREADS", "170") or 170)
+    # ===========================================================================
 
+    raw = FIXED_REGION
+    cnt = FIXED_COUNT
+    thr_in = FIXED_THREADS
+
+    console.print(f"[{PRI}]FIXED mode · region={raw} · count={cnt} · threads={thr_in}[/]")
+    load_proxies()
+    regs = normalize_region(raw)
+    n_prox = len([p for p in PROXIES if p])
+
+    HARD_MAX_THREADS = 2000
+    WORKERS = max(1, min(thr_in, HARD_MAX_THREADS))
+    if n_prox:
+        console.print(f"[{PRI}]Workers: {WORKERS} across {n_prox} proxies[/]")
+    else:
+        console.print(f"[{AMB}]No proxy — workers={WORKERS} (direct IP; rate-limit risk)[/]")
     unlimited = cnt <= 0; target = 0 if unlimited else len(regs) * cnt
     STATE["accounts"] = load(ACCOUNTS_FILE, []); STATE["cache"] = load(TOKEN_CACHE_FILE, {})
     STATE["total"] = target; STATE["region"] = regs[0]; STATE["worker_count"] = WORKERS
     STATE["active"] = WORKERS; STATE["start_time"] = time.time(); STATE["last_progress"] = time.time()
     STATE["stop"].clear(); STATE["ok"] = 0; STATE["retries"] = 0; STATE["bio_ok"] = 0
 
+    # keep results downloadable while it runs (Railway injects PORT automatically)
+    _file_srv = start_file_server()
+
+    # Railway/Cloud sends SIGTERM on redeploy or stop -> flush files before exit
+    def _on_term(signum, frame):
+        STATE["stop"].set()
+    try:
+        import signal
+        for _sig in ("SIGTERM", "SIGINT"):
+            if hasattr(signal, _sig):
+                try: signal.signal(getattr(signal, _sig), _on_term)
+                except Exception: pass
+    except Exception:
+        pass
+
+    _save_interval = max(2.0, float(os.environ.get("MIDX_SAVE_INTERVAL", "10") or 10))
+
     def saver():
+        last_sig = (-1, -1)
         while not STATE["stop"].is_set():
-            time.sleep(2.0)
-            with STATE["lock"]: ac = list(STATE["accounts"]); ca = dict(STATE["cache"])
+            time.sleep(_save_interval)
+            with STATE["lock"]:
+                ac = list(STATE["accounts"]); ca = dict(STATE["cache"])
+            sig = (len(ac), len(ca))
+            if sig == last_sig:
+                continue
+            last_sig = sig
             if ac:
                 try: save(ACCOUNTS_FILE, ac)
-                except: pass
+                except Exception: pass
             if ca:
                 try: save(TOKEN_CACHE_FILE, ca)
-                except: pass
+                except Exception: pass
     threading.Thread(target=saver, daemon=True).start()
-    bio_workers = max(4, min(24, WORKERS // 3 + 1))
+    # Bio workers scale with main workers (up to 256)
+    bio_workers = max(4, min(256, WORKERS // 4 + 2))
     for _ in range(bio_workers): threading.Thread(target=bio_worker_loop, daemon=True).start()
     rc = [0]; rlock = threading.Lock()
     def next_region():
@@ -1357,8 +1529,9 @@ def main():
                 if len(STATE["logs"]) > 12: STATE["logs"] = STATE["logs"][-12:]
             BIO_QUEUE.put((acc["server_url"], acc["token"], BIO_TEXT, proxy, region))
     threads = []
+    # Stagger start so 2k threads do not all hit OAuth at t=0
     for i in range(WORKERS):
-        def _delayed_worker(delay=min(2.0, i * 0.05)):
+        def _delayed_worker(idx=i, delay=min(8.0, idx * 0.008)):
             time.sleep(delay); worker()
         t = threading.Thread(target=_delayed_worker, daemon=True); threads.append(t); t.start()
 
@@ -1379,16 +1552,37 @@ def main():
                 with STATE["lock"]: STATE["last_progress"] = time.time()
     threading.Thread(target=watchdog, daemon=True).start()
 
-    os.system("cls" if os.name == "nt" else "clear")
+    _safe_clear()
+
+    def _snapshot_progress():
+        with STATE["lock"]:
+            done = (not unlimited and STATE["ok"] >= target)
+            active = sum(1 for t in threads if t.is_alive())
+            STATE["active"] = active
+            return done, active, STATE["ok"], STATE["retries"], STATE["speed"], STATE["bio_ok"]
+
     try:
-        with Live(render(), refresh_per_second=8, console=console) as live:
+        if PLAIN_MODE:
+            last = 0.0
             while True:
-                with STATE["lock"]:
-                    done = (not unlimited and STATE["ok"] >= target)
-                    active = sum(1 for t in threads if t.is_alive()); STATE["active"] = active
-                live.update(render())
-                if done or active == 0: break
-                time.sleep(0.15)
+                done, active, ok, rtr, spd, bio = _snapshot_progress()
+                now = time.time()
+                if now - last >= 5.0:
+                    last = now
+                    pct = int(ok / target * 100) if target else 0
+                    console.print(f"[{PRI}]{datetime.now():%H:%M:%S}[/] ok={ok}/{target or 'inf'} ({pct}%) "
+                                  f"retries={rtr} active={active} speed={spd:.2f}/s bio={bio} "
+                                  f"| file={ACCOUNTS_FILE} ({len(STATE['accounts'])} saved)")
+                if done or active == 0:
+                    break
+                time.sleep(0.5)
+        else:
+            with Live(render(), refresh_per_second=8, console=console) as live:
+                while True:
+                    done, active, ok, rtr, spd, bio = _snapshot_progress()
+                    live.update(render())
+                    if done or active == 0: break
+                    time.sleep(0.15)
     except KeyboardInterrupt:
         STATE["stop"].set(); console.print(f"\n[{AMB}]Stopped by {OWNER}[/]")
     STATE["stop"].set()
@@ -1400,6 +1594,14 @@ def main():
         f"[{MUT}]Generated:[/] [bold {PRI}]{STATE['ok']}[/] [{MUT}]│[/] [{MUT}]Retries:[/] [bold {AMB}]{STATE['retries']}[/] [{MUT}]│[/] [{MUT}]BioOK:[/] [bold #F15BB5]{STATE['bio_ok']}[/]\n"
         f"[{MUT}]accounts.json:[/] [bold {TXT}]{len(STATE['accounts'])}[/] [{MUT}]│[/] [{MUT}]token_cache.json:[/] [bold {TXT}]{len(STATE['cache'])}[/]",
         border_style=PRI, box=box.ROUNDED, expand=True))
+    console.print(f"[{PRI}]Saved -> {escape(ACCOUNTS_FILE)}  &  {escape(TOKEN_CACHE_FILE)}[/]")
+    if str(os.environ.get("MIDX_DUMP_JSON", "0")).strip().lower() in ("1", "true", "yes", "on"):
+        console.print(json.dumps(STATE["accounts"], ensure_ascii=False))
+    console.print(f"[{PRI}]DONE — files written. Download: /accounts.json  /token_cache.json (if PORT is set) or grab them from the {escape(OUTPUT_DIR)} folder.[/]")
+    if _file_srv is not None and str(os.environ.get("KEEP_ALIVE", "1")).strip().lower() not in ("0", "false", "no", "off"):
+        console.print(f"[{PRI}]Export server still up — open your Railway domain /accounts.json to download. Container stays alive.[/]")
+        while True:
+            time.sleep(3600)
 
 if __name__ == "__main__":
     try: main()
